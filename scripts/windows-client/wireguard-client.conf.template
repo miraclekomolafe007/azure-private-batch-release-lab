@@ -1,0 +1,12 @@
+# Sanitized Windows WireGuard template, not a shell script.
+[Interface]
+PrivateKey = KEEP-THE-GENERATED-WINDOWS-PRIVATE-KEY
+Address = 172.27.240.2/32
+DNS = 172.27.240.1
+MTU = 1380
+
+[Peer]
+PublicKey = PASTE-SERVER-PUBLIC-KEY
+Endpoint = ACCESS-VM-PUBLIC-IP:51820
+AllowedIPs = 10.10.0.0/16, 10.20.0.0/16, 10.30.0.0/16, 172.27.240.0/24
+PersistentKeepalive = 25

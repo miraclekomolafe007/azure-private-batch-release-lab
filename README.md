@@ -4,6 +4,10 @@ An Azure networking lab where a storage account that holds **vaccine batch relea
 
 I built this as AZ-700 (Azure Network Engineer) preparation.
 
+**Full write-up on Medium:** [Secure Azure Cloud Network Infrastructure for Private Access to Vaccine Batch-Release Records](https://medium.com/@miraclekomolafe007/secure-azure-cloud-network-infrastructure-for-private-access-to-vaccine-batch-release-records-c6b02ef0cc49)
+
+The scenario: a vaccine distributor's quality officers must review batch-release records remotely, reviewers must be read-only, and warehouse workloads must not be able to reach the records.
+
 ## What I built
 
 ```mermaid
@@ -29,7 +33,7 @@ flowchart LR
 
 | Piece | What it does |
 |---|---|
-| Hub VNet and `VM-BATCH-ACCESS` | WireGuard entry point. Has the only public IP. WireGuard (UDP 51820) is open only to the admin's IP. |
+| Hub VNet and `VM-BATCH-ACCESS` | Ubuntu VM that acts as the WireGuard server, DNS forwarder (dnsmasq) and firewall (nftables). It has the only public IP. WireGuard (UDP 51820) is open only to the tester's IP. |
 | Quality VNet | Holds the quality VM and the private endpoint for the storage account. |
 | Warehouse VNet and `VM-WAREHOUSE` | A second workload that must **not** reach the batch records. |
 | Peerings | Hub to quality and hub to warehouse. There is no peering between quality and warehouse. |
@@ -37,11 +41,25 @@ flowchart LR
 | Private endpoint and private DNS | `batchstorage007.blob.core.windows.net` resolves to `10.20.2.4` inside the VNets. |
 | Storage account | Public network access off, shared key access off, default network rule Deny. |
 | NSGs | Each subnet has its own NSG that ends in a `DENY-OTHER` rule. `NSG-BATCH-PE` allows the quality subnet to reach the endpoint on 443 and explicitly denies the warehouse range `10.30.0.0/16`. |
-| Managed identity | The VMs use their system-assigned identity to get a token and call the Blob service. No keys. |
+| Managed identity and roles | The VMs use their system-assigned identity to call the Blob service, with no keys. The quality VM was given Storage Blob Data Contributor temporarily to upload the sample data, then kept only Storage Blob Data Reader. A separate Entra guest identity with Reader on the container represents the remote quality officer. |
 
-## Test scripts
+## Results (as reported in the article)
 
-Both scripts are shell scripts with an embedded Python check. They are written to be run from the Azure Portal on the quality VM (Run command, RunShellScript).
+| Test | Result |
+|---|---|
+| Quality VM reads the batch CSV | HTTP 200 |
+| Quality VM tries to write a new blob | HTTP 403 `AuthorizationPermissionMismatch`. The original CSV was unchanged. |
+| Upload of the sample CSV through the private endpoint | HTTP 201, read-back HTTP 200, matching SHA-256 hashes |
+| Storage name from the Windows laptop over the VPN | Resolves to `10.20.2.4`, HTTPS works from tunnel address `172.27.240.2`, SSH works to both workload VMs |
+| VPN off, then on | TCP to `10.20.2.4:443` fails with the VPN off and works with it on |
+| Warehouse isolation test: deny, temporary allow, deny again | Request timed out, then read succeeded (HTTP 200), then timed out again. The temporary quality-to-warehouse peering and allow rule were removed after the test. |
+| Reboot of the access VM | Startup-order problem found and fixed. Afterwards nftables, WireGuard and dnsmasq came back active and enabled, forwarding stayed on, and DNS returned `10.20.2.4`. |
+
+The access server is a single point of failure. A production version would need an availability and monitoring plan, patching and key management. The article also covers the $30 monthly budget and alerts I set for the lab.
+
+## Scripts
+
+The test scripts below are shell scripts with an embedded Python check, written to run from the Azure Portal (Run command, RunShellScript). The upload script is an archived equivalent of the one used, as noted in the article.
 
 | Script | What it checks |
 |---|---|
@@ -50,21 +68,25 @@ Both scripts are shell scripts with an embedded Python check. They are written t
 
 Both scripts stop if the DNS answer is anything other than `10.20.2.4`, so a wrong DNS setup cannot silently pass.
 
+**Access server setup** is in [`scripts/access-server/`](scripts/access-server/), in the order I ran it with Azure Run Command on `VM-BATCH-ACCESS`: packages, IP forwarding, WireGuard keys and config, nftables filtering with a narrow source NAT, a timed firewall rollback helper, dnsmasq, and read-only state checks. Script `12` is a **reconstructed** equivalent of the startup-order repair (the original was not recoverable) and has not been run in Azure. Numbers `04`, `08` and `12` match the references inside the scripts, and there is no script `11` here.
+
+**Windows client** files are in [`scripts/windows-client/`](scripts/windows-client/): a sanitized WireGuard config template with placeholders for the keys and the server address, and the diagnostics script (DNS, HTTPS and SSH checks).
+
 ## Terraform
 
 [`terraform/batch-storageproject-main.tf`](terraform/batch-storageproject-main.tf) is an export of the lab from the Azure portal (azurerm 4.80.0). Please note:
 
 - **It is an export, not hand-written code, and it has not been validated or applied.** Expect small fixes before it applies cleanly.
 - **Placeholders.** The subscription ID, the SSH public key, the private endpoint GUID and the public IPs in the NSG rules are replaced with `<…>` markers. Use your own values.
-- **Not everything is in the export.** It contains two VMs (`VM-BATCH-ACCESS` and `VM-WAREHOUSE`). `VM-QUALITY`, which the scripts and NSG rules refer to, is not in this file. Role assignments (such as Storage Blob Data Reader) are not in it either.
+- **Not everything is in the export.** It contains two VMs (`VM-BATCH-ACCESS` and `VM-WAREHOUSE`). `VM-QUALITY`, which the scripts and NSG rules refer to, is not in this file. The article mentions exports from two resource groups, and this repo holds one file. Role assignments (such as Storage Blob Data Reader) are not in it either, because I created them in the portal.
 - **Two `TEMP-VPN-SSH-TEST` rules** on `NSG-BATCH-ACCESS` are leftovers from testing the VPN. Remove them in real use.
-- The resources are tagged `DeleteBy` and `Project = AZ700-Batch`. The lab runs in Spain Central.
+- The resources are tagged `DeleteBy` and `Project = AZ700-Batch`. The lab ran in Spain Central, and the resource group has since been deleted.
 
 ## Repository layout
 
 ```
 terraform/   Exported Terraform for the lab
-scripts/     Test scripts run on the quality VM
+scripts/     Test scripts, access-server setup, Windows client files
 LICENSE      MIT
 ```
 
